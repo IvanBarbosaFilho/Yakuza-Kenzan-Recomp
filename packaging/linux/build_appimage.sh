@@ -74,6 +74,11 @@ VKL=$(nix-build '<nixpkgs>' -A vulkan-loader --no-out-link)
 for l in libEGL.so.1 libGL.so.1 libGLX.so.0 libGLdispatch.so.0 libOpenGL.so.0 libGLESv2.so.2; do cp -L "$GLVND/lib/$l" "$FB/$l"; done
 cp -L "$VKL/lib/libvulkan.so.1" "$FB/libvulkan.so.1"
 for f in "$FB"/*.so*; do add_with_deps "$f"; done
+# libxkbcommon: the host's when it has one (Steam Deck fix by nnnns75, github.com/nnnns75/fix-kenzan-steamdeck):
+# winit dlopens the host's libxkbcommon-x11, and pairing it with the bundle's libxkbcommon crashes
+# (xkb_state_update_derived). The bundle's copy waits in usr/lib/host-first, after the host's folders.
+mkdir -p "$APP/usr/lib/host-first"
+[ -e "$APP/usr/lib/libxkbcommon.so.0" ] && mv "$APP/usr/lib/libxkbcommon.so.0" "$APP/usr/lib/host-first/"
 
 echo "== launchers"
 cat > "$APP/AppRun" <<'EOF'
@@ -88,8 +93,26 @@ export KZ_LIBPATH="$HERE/usr/lib:$HOST"
 # no GL/EGL or Vulkan loader of the host's (NixOS): the bundle's (usr/lib/fallback), after the host's
 has() { local IFS=:; for d in $HOST; do [ -e "$d/$1" ] && return 0; done; return 1; }
 if ! has libEGL.so.1 || ! has libvulkan.so.1; then export KZ_LIBPATH="$KZ_LIBPATH:$HERE/usr/lib/fallback"; fi
+# Steam Deck / SteamOS fixes by nnnns75 (github.com/nnnns75/fix-kenzan-steamdeck):
+# libxkbcommon: libxkbcommon-x11 is the host's (winit dlopens it), so libxkbcommon must be the host's
+# too. The launcher always takes the host's (the bundle's, usr/lib/host-first, only when the host has
+# none); the game takes it only when it is recent enough for the bundle's SDL3 (V_1.10.0).
+LAUNCHER_LIBPATH="$KZ_LIBPATH:$HERE/usr/lib/host-first"
+host_xkb=""
+for d in ${HOST//:/ }; do [ -e "$d/libxkbcommon.so.0" ] && { host_xkb="$d/libxkbcommon.so.0"; break; }; done
+if [ -n "$host_xkb" ] && grep -aq "V_1.10.0" "$host_xkb"; then
+  export KZ_LIBPATH="$LAUNCHER_LIBPATH"
+else
+  export KZ_LIBPATH="$HERE/usr/lib/host-first:$KZ_LIBPATH"
+fi
+# the bundle's libX11/libxkbcommon look for their data under /nix/store: the host's
+[ -z "${XLOCALEDIR:-}" ] && [ -d /usr/share/X11/locale ] && export XLOCALEDIR=/usr/share/X11/locale
+[ -z "${XKB_CONFIG_ROOT:-}" ] && [ -d /usr/share/X11/xkb ] && export XKB_CONFIG_ROOT=/usr/share/X11/xkb
+# the bundle's SDL3 looks for the Vulkan loader under /nix/store: without this the game window fails
+# ("SDL_CreateWindow failed: Failed loading /nix/store/.../libvulkan.so.1") -> sound, no picture
+[ -z "${SDL_VULKAN_LIBRARY:-}" ] && export SDL_VULKAN_LIBRARY=libvulkan.so.1
 export PATH="$HERE/usr/bin:$PATH"
-exec "$KZ_LDSO" --library-path "$KZ_LIBPATH" "$HERE/usr/bin/kenzan-launcher" "$@"
+exec "$KZ_LDSO" --library-path "$LAUNCHER_LIBPATH" "$HERE/usr/bin/kenzan-launcher" "$@"
 EOF
 cat > "$APP/usr/bin/7zz" <<'EOF'
 #!/bin/bash

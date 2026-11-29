@@ -135,6 +135,7 @@ impl App {
                 use eframe::glow::HasContext;
                 unsafe { gl.get_parameter_string(eframe::glow::RENDERER) }
             })
+            .or_else(|| cc.wgpu_render_state.as_ref().map(|rs| rs.adapter.get_info().name))
             .map(|r| r.split(" (").next().unwrap_or(&r).trim().to_string())
             .unwrap_or_else(|| "Unknown GPU".into());
         let lay = layout::Layout::detect(find_root());
@@ -1420,12 +1421,25 @@ fn main() -> eframe::Result {
         if g.error.is_some() { std::process::exit(1); }
         return Ok(());
     }
+    // Linux / Steam Deck: the launcher's OpenGL path (EGL/GLX through glutin) fails on SteamOS inside
+    // the AppImage ("NoGlutinConfigs ... provided display handle is not supported"), and so does wgpu's
+    // GLES backend. Draw the launcher with Vulkan, like the game. KZ_RENDERER=glow restores the old path.
+    // (Steam Deck fix by nnnns75, github.com/nnnns75/fix-kenzan-steamdeck.)
+    #[cfg(target_os = "linux")]
+    let use_glow = std::env::var("KZ_RENDERER").map(|v| v.eq_ignore_ascii_case("glow")).unwrap_or(false);
+    #[cfg(target_os = "linux")]
+    if !use_glow && std::env::var_os("WGPU_BACKEND").is_none() {
+        std::env::set_var("WGPU_BACKEND", "vulkan");   // still single-threaded here
+    }
+    #[cfg(not(target_os = "linux"))]
+    let use_glow = true;
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Kenzan! — Launcher")
             .with_app_id("kenzan-launcher")
             .with_inner_size([1320.0, 820.0])
             .with_min_inner_size([1100.0, 660.0]),
+        renderer: if use_glow { eframe::Renderer::Glow } else { eframe::Renderer::Wgpu },
         ..Default::default()
     };
     eframe::run_native("kenzan-launcher", opts, Box::new(|cc| Ok(Box::new(App::new(cc)))))

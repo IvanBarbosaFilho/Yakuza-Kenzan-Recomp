@@ -127,6 +127,11 @@ Your settings, the installed game, saves and logs are in `~/.local/share/kenzan-
 `~/.cache/kenzan-port/`. To uninstall, delete those two folders, the AppImage, and
 `~/.local/share/applications/kenzan-port.desktop`.
 
+**Steam Deck / SteamOS:** the AppImage carries the Steam Deck fixes from
+[nnnns75](https://github.com/nnnns75/fix-kenzan-steamdeck) (the launcher draws with Vulkan, like the game; if its
+window does not open on your system, `KZ_RENDERER=glow` brings back the OpenGL one). Start it from Desktop mode
+once; for Game mode, add the AppImage to Steam as a non-Steam game.
+
 ## Windows
 
 `Kenzan Launcher.exe` and the `engine` folder next to it are the whole port; nothing is installed into Windows
@@ -209,6 +214,9 @@ bash packaging/windows/build_windows.sh   # cross-builds the Windows folder (cla
   which the port applies to the game's code before recompiling it; and the *Gameplay cheats* of
   [KenzanPatches](https://github.com/CptPakundo/KenzanPatches) (MIT), built in as switches on the in-game
   menu's Cheats page (F2).
+- **nnnns75** ([fix-kenzan-steamdeck](https://github.com/nnnns75/fix-kenzan-steamdeck)): the Steam Deck /
+  SteamOS fixes -- the launcher drawn with Vulkan, the host's libxkbcommon and X11 data, and the game window's
+  Vulkan loader.
 - **[ps3recomp](https://github.com/sp00nznet/ps3recomp)** by Ned Heller / sp00nznet and its contributors: the
   recompiler and runtime this port is built on (MIT).
 - **[inFAMOUS 2 native PC port](https://github.com/SamiEnazi/infamous2-port)** by SamiEnazi and its
