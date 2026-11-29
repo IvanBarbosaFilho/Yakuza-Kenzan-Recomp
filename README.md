@@ -206,7 +206,9 @@ bash packaging/windows/build_windows.sh   # cross-builds the Windows folder (cla
   tools), **TheEdgyNerd** (msg file identification); with thanks to Egomaniac, Kungfugloves, jole7777 and
   chalk3422 (font atlas). The port would not be in English without them.
 - **Pakundo**: the RPCS3 patches *Framerate - Core: 60 FPS / 120 FPS* and *Framerate - Minigames* for this game,
-  which the port applies to the game's code before recompiling it.
+  which the port applies to the game's code before recompiling it; and the *Gameplay cheats* of
+  [KenzanPatches](https://github.com/CptPakundo/KenzanPatches) (MIT), built in as switches on the in-game
+  menu's Cheats page (F2).
 - **[ps3recomp](https://github.com/sp00nznet/ps3recomp)** by Ned Heller / sp00nznet and its contributors: the
   recompiler and runtime this port is built on (MIT).
 - **[inFAMOUS 2 native PC port](https://github.com/SamiEnazi/infamous2-port)** by SamiEnazi and its

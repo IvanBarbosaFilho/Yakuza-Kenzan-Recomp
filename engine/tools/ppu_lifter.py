@@ -1397,6 +1397,9 @@ class PPULifter:
                     if start <= _c < end:
                         internal_targets.add(_c)
 
+        if _PATCHES:   # PPU_PATCH_FILE: the alternatives' branch targets get labels too
+            internal_targets |= _PATCHES.alt_targets(start, end)
+
         emitted_labels: set[int] = set()
         for insn in range_insns:
             # Label
@@ -1407,6 +1410,10 @@ class PPULifter:
             c_line = self._translate(insn, func)
             if _PATCHES:   # PPU_PATCH_FILE: run-time alternatives (ppu_fastpath.patch_line)
                 c_line = _PATCHES.patch_line(self, insn, func, c_line)
+                if c_line and "\n" in c_line:   # a code cave behind a switch: its own lines and labels
+                    for piece in c_line.split("\n"):
+                        func.body_lines.append(piece if piece.startswith("loc_") else f"    {piece}")
+                    continue
             if c_line:
                 func.body_lines.append(f"    {c_line}")
 

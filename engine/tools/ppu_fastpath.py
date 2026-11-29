@@ -877,6 +877,21 @@ def _patches() -> dict:
                 if not ln:
                     continue
                 f = ln.split()
+                if f[0] == "cave":   # cave <entry> <slot> <orig> <vbase> <word>,...  (see _cave_lines)
+                    if len(f) != 6:
+                        raise RuntimeError(f"PPU_PATCH_FILE: '{ln}': want cave <entry> <slot> <orig> <vbase> <words>")
+                    a, slot, orig, vb = int(f[1], 16), int(f[2], 0), int(f[3], 16), int(f[4], 16)
+                    words = []
+                    for w in f[5].split(","):
+                        if w.startswith("s"):   # s<slot>:<default>|<alt 1>|...
+                            sl, ws = w[1:].split(":")
+                            words.append((int(sl, 0), [int(x, 16) for x in ws.split("|")]))
+                        else:
+                            words.append(int(w, 16))
+                    if not 0 <= slot < 256 or not words or a in _patch_map:
+                        raise RuntimeError(f"PPU_PATCH_FILE: bad or repeated line '{ln}'")
+                    _patch_map[a] = ("cave", slot, orig, vb, words)
+                    continue
                 if len(f) != 4:
                     raise RuntimeError(f"PPU_PATCH_FILE: '{ln}': want <addr> <slot> <orig> <alt>[,<alt>...]")
                 a, slot, orig = int(f[0], 16), int(f[1], 0), int(f[2], 16)
@@ -892,6 +907,8 @@ def patch_line(lifter, insn, func, c_line: str) -> str:
     p = _patches().get(insn.addr)
     if p is None:
         return c_line
+    if p[0] == "cave":
+        return _cave_lines(lifter, insn, func, c_line, p)
     slot, orig, alts = p
     if insn.raw != orig:
         raise RuntimeError(f"PPU_PATCH_FILE: 0x{insn.addr:08X} holds {insn.raw:08X}, not {orig:08X} "
@@ -900,15 +917,146 @@ def patch_line(lifter, insn, func, c_line: str) -> str:
     sides = []
     for w in alts + [None]:
         code = c_line if w is None else lifter._translate(decode(w, insn.addr), func)
-        code = (code or "").strip() or ";"
-        if _RE_XFER.search(code):
-            raise RuntimeError(f"PPU_PATCH_FILE: 0x{insn.addr:08X}: {'the original' if w is None else '%08X' % w} "
-                               f"is not straight-line code: {code[:80]}")
-        sides.append(code)
+        sides.append((code or "").strip() or ";")
     STATS["patch"] = STATS.get("patch", 0) + 1
+    if any(_RE_XFER.search(c) for c in sides):
+        # A transfer among them (a branch, a call): each side its own block, joined by labels
+        # (loc_E<k><addr>: the plain sites are below 0x01000000), so the passes after the lift see
+        # only gotos, labels and calls on lines of their own. A branch's target is a label of this
+        # function: alt_targets() added it before the lift emitted the labels.
+        if insn.addr >= 0x01000000 or len(sides) > 15:
+            raise RuntimeError(f"PPU_PATCH_FILE: 0x{insn.addr:08X}: too many alternatives or too high an address")
+        lab = lambda k: f"loc_E{k:X}{insn.addr:06X}"
+        out = [f"if (__builtin_expect(g_ppu_patch[{slot}] == {k + 1}, 0)) goto {lab(k)};" for k in range(len(sides) - 1)]
+        out += [sides[-1], f"goto {lab(15)};"]
+        for k, c in enumerate(sides[:-1]):
+            out += [f"{lab(k)}:", c, f"goto {lab(15)};"]
+        out.append(f"{lab(15)}: ;")
+        return "\n".join(out)
     out = " else ".join("if (__builtin_expect(g_ppu_patch[%d] == %d, 0)) { %s }" % (slot, k + 1, s)
                         for k, s in enumerate(sides[:-1]))
     return out + " else { %s }" % sides[-1]
+
+
+def alt_targets(start: int, end: int) -> set:
+    """The in-range targets of the plain alternatives' branches (b / bc, no link) at sites in
+    [start, end): labels the function must have for patch_line's blocks."""
+    out = set()
+    for a, p in _patches().items():
+        if p[0] == "cave" or not start <= a < end:
+            continue
+        for w in p[2]:
+            op = w >> 26
+            if op not in (16, 18) or w & 1 or w & 2:
+                continue
+            d = (w & 0x03FFFFFC) - (0x04000000 if w & 0x02000000 else 0) if op == 18 else \
+                (w & 0xFFFC) - (0x10000 if w & 0x8000 else 0)
+            t = a + d
+            if not start <= t < end:
+                raise RuntimeError(f"PPU_PATCH_FILE: 0x{a:08X}: alternative {w:08X} branches out of its "
+                                   f"function to 0x{t:08X}")
+            out.add(t)
+    return out
+
+
+def _cave_word(w: int, a: int, ret: int, vend: int) -> int:
+    """A cave word as the lift reads it at virtual address `a`: absolute branches made relative,
+    `bc` with BO "always" made `b`, a branch to the return address (`ret`) made one to the cave's
+    end (`vend`). Raises if a relative form cannot reach."""
+    op = w >> 26
+    if op == 18:
+        li = w & 0x03FFFFFC
+        if li & 0x02000000:
+            li -= 0x04000000
+        t = (li if w & 2 else a + li) & 0xFFFFFFFF
+        if t == ret:
+            t = vend
+        d = t - a
+        if not -0x2000000 <= d < 0x2000000:
+            raise RuntimeError(f"PPU_PATCH_FILE cave: branch at 0x{a:08X} to 0x{t:08X} out of reach")
+        return 0x48000000 | (d & 0x03FFFFFC) | (w & 1)
+    if op == 16:
+        bd = w & 0xFFFC
+        if bd & 0x8000:
+            bd -= 0x10000
+        t = (bd if w & 2 else a + bd) & 0xFFFFFFFF
+        if t == ret:
+            t = vend
+        if ((w >> 21) & 0x14) == 0x14:   # branch always
+            d = t - a
+            return 0x48000000 | (d & 0x03FFFFFC) | (w & 1)
+        d = t - a
+        if not -0x8000 <= d < 0x8000:
+            raise RuntimeError(f"PPU_PATCH_FILE cave: bc at 0x{a:08X} to 0x{t:08X} out of reach")
+        return (w & 0xFFFF0001) | (d & 0xFFFC)
+    return w
+
+
+def _cave_lines(lifter, insn, func, c_line: str, p) -> str:
+    """A `cave` line of PPU_PATCH_FILE (an RPCS3 calloc code cave behind a switch):
+
+        if (g_ppu_patch[slot] == 1) goto <cave>;
+        <the original instruction>
+        goto <end>;
+      <cave>:
+        <the cave's instructions, lifted in this function: its locals, its labels>
+      <end>: ;
+
+    The cave runs where it was patched in, on the function's own registers, as RPCS3 runs it
+    (its last word, `b <entry + 4>`, is the fall to <end>; a `blr` in it returns from the
+    function). Its words sit at a virtual address (`vbase`, unique per cave, labels
+    loc_<vbase + 4i>); a branch out of the cave anywhere but the return address stops the lift.
+    A word `s<slot>:<default>|<alt>...` is a configurable value: g_ppu_patch[slot] picks it
+    (0 = the default), each alternative straight-line."""
+    import copy
+    from ppu_disasm import decode
+    _, slot, orig, vb, words = p
+    if insn.raw != orig:
+        raise RuntimeError(f"PPU_PATCH_FILE: 0x{insn.addr:08X} holds {insn.raw:08X}, not {orig:08X} "
+                           f"(another EBOOT?)")
+    ret, n = insn.addr + 4, len(words)
+    vend = vb + 4 * n
+    fake = copy.copy(func)
+    fake.start_addr, fake.end_addr = vb, vend + 4
+    norm, labels = [], {vb, vend}
+    for i, w in enumerate(words):
+        a = vb + 4 * i
+        if isinstance(w, tuple):
+            norm.append((w[0], [_cave_word(x, a, ret, vend) for x in w[1]]))
+            continue
+        x = _cave_word(w, a, ret, vend)
+        norm.append(x)
+        op = x >> 26
+        if op in (16, 18) and not x & 1:
+            d = (x & 0x03FFFFFC) - (0x04000000 if x & 0x02000000 else 0) if op == 18 else \
+                (x & 0xFFFC) - (0x10000 if x & 0x8000 else 0)
+            t = a + d
+            if not vb <= t <= vend:
+                raise RuntimeError(f"PPU_PATCH_FILE cave 0x{insn.addr:08X}: 0x{a:08X} branches out to 0x{t:08X}")
+            labels.add(t)
+    out = [f"if (__builtin_expect(g_ppu_patch[{slot}] == 1, 0)) goto loc_{vb:08X};",
+           c_line.strip() or ";", f"goto loc_{vend:08X};"]
+    for i, w in enumerate(norm):
+        a = vb + 4 * i
+        if a in labels:
+            out.append(f"loc_{a:08X}:")
+        if isinstance(w, tuple):
+            sl, ws = w
+            sides = []
+            for x in ws:
+                code = (lifter._translate(decode(x, a), fake) or "").strip() or ";"
+                if _RE_XFER.search(code):
+                    raise RuntimeError(f"PPU_PATCH_FILE cave 0x{insn.addr:08X}: value {x:08X} at 0x{a:08X} "
+                                       f"is not straight-line: {code[:80]}")
+                sides.append(code)
+            line = " else ".join("if (__builtin_expect(g_ppu_patch[%d] == %d, 0)) { %s }" % (sl, k, c)
+                                 for k, c in enumerate(sides) if k) + " else { %s }" % sides[0]
+            out.append(line if len(sides) > 1 else sides[0])
+            continue
+        out.append((lifter._translate(decode(w, a), fake) or "").strip() or ";")
+    out.append(f"loc_{vend:08X}: ;")
+    STATS["patch_cave"] = STATS.get("patch_cave", 0) + 1
+    return "\n".join(out)
 
 
 _RE_PATCH_SLOT = re.compile(r"g_ppu_patch\[(\d+)\] == 1\b")
