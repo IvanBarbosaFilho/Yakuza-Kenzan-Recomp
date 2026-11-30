@@ -51,6 +51,9 @@ if has modules; then
     cd '$D'
     for f in 30 60 120 jp30 jp60 jp120; do
       p=work/port\$f; [ \$f = 30 ] && p=port
+      # the cheats lifts (tools/cheats/build_lift.sh: work/port_<en|jp><fps>ch) when they are there
+      l=en\${f#jp}; [ \${f#jp} != \$f ] && l=jp\${f#jp}; [ -d work/port_\${l}ch ] && p=work/port_\${l}ch
+      echo \"   \$f: \$p\"
       nice -n 19 python3 -I tools/build_module.py --port \$p --engine engine --out '$WIN/module'\$f --dll-dir '$WIN/m'\$f \
         --llvm '$WIN/llvm' --host windows --jobs '${JOBS:-12}' > '$WIN/mod'\$f.log 2>&1 || { echo \"module \$f FAILED\"; tail -5 '$WIN/mod'\$f.log; exit 1; }
       tail -1 '$WIN/mod'\$f.log
