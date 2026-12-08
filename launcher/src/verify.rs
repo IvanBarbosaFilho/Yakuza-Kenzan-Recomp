@@ -20,7 +20,15 @@ struct Entry<'a> {
     size_jp: u64,
     sha_jp: &'a str,
     size_en: Option<u64>,
+    /// The translated file's SHA-1 prefix; several, comma-separated, when releases of the patch differ
+    /// (the patch was re-released with four .par files changed and their sizes kept, 2026-11-30).
     sha_en: Option<&'a str>,
+}
+
+impl Entry<'_> {
+    fn en_ok(&self, h: &str) -> bool {
+        self.sha_en.map(|l| l.split(',').any(|x| x.trim() == h)).unwrap_or(false)
+    }
 }
 
 fn entries() -> Vec<Entry<'static>> {
@@ -113,6 +121,7 @@ pub fn run(data: PathBuf, p: Shared) {
     let total: u64 = list.iter().map(|e| e.size_jp.max(e.size_en.unwrap_or(0))).sum::<u64>().max(1);
     let mut read = 0u64;
     let mut bad: Vec<String> = Vec::new();
+    let mut bad_tr: Vec<String> = Vec::new();
     set(&p, "Checking the game files…", 0.0);
     note(&p, format!("{} files to check ({:.1} GB)", list.len(), total as f64 / 1e9));
     let mut last = std::time::Instant::now();
@@ -136,7 +145,7 @@ pub fn run(data: PathBuf, p: Shared) {
                     bad.push(format!("damaged (size {} instead of {}): {}", m.len(), e.size_jp, e.rel));
                 } else {
                     match sha16(&f, &mut tick) {
-                        Some(h) if h == e.sha_jp || Some(h.as_str()) == e.sha_en => {}
+                        Some(h) if h == e.sha_jp || e.en_ok(&h) => {}
                         Some(_) => bad.push(format!("damaged (wrong contents): {}", e.rel)),
                         None => bad.push(format!("unreadable: {}", e.rel)),
                     }
@@ -145,14 +154,15 @@ pub fn run(data: PathBuf, p: Shared) {
         }
         // the translation's copy, beside the game (V1.0.2+)
         if layer {
-            if let (Some(se), Some(he)) = (e.size_en, e.sha_en) {
+            if let (Some(se), Some(_)) = (e.size_en, e.sha_en) {
                 let t = find_ci(&tr, e.rel);
                 match fs::metadata(&t) {
-                    Err(_) => bad.push(format!("missing from the translation: {}", e.rel)),
-                    Ok(m) if m.len() != se => bad.push(format!("damaged in the translation (size): {}", e.rel)),
+                    Err(_) => bad_tr.push(format!("missing from the translation: {}", e.rel)),
+                    Ok(m) if m.len() != se => bad_tr.push(format!("damaged in the translation (size): {}", e.rel)),
                     Ok(_) => match sha16(&t, &mut tick) {
-                        Some(h) if h == he => {}
-                        _ => bad.push(format!("damaged in the translation (wrong contents): {}", e.rel)),
+                        Some(h) if e.en_ok(&h) => {}
+                        Some(h) => bad_tr.push(format!("damaged in the translation (wrong contents, {h}): {}", e.rel)),
+                        None => bad_tr.push(format!("unreadable in the translation: {}", e.rel)),
                     },
                 }
             }
@@ -163,11 +173,18 @@ pub fn run(data: PathBuf, p: Shared) {
             }
         }
     }
-    let summary = if bad.is_empty() {
-        format!("All {} game files are intact.", list.len())
-    } else {
-        format!("{} damaged or missing game file(s): extract the game again from your disc/ISO and reinstall.", bad.len())
+    // the disc's files and the translation's are told apart: a bad translation file is fixed by
+    // installing the translation again, not by extracting the disc again
+    let summary = match (bad.len(), bad_tr.len()) {
+        (0, 0) => format!("All {} game files are intact.", list.len()),
+        (0, t) => format!("{t} damaged or missing translation file(s): install the translation patch again."),
+        (g, 0) => format!("{g} damaged or missing game file(s): extract the game again from your disc/ISO and reinstall."),
+        (g, t) => format!(
+            "{g} damaged or missing game file(s) and {t} translation file(s): extract the game again from \
+             your disc/ISO and reinstall it with the translation patch."
+        ),
     };
+    bad.append(&mut bad_tr);
     for b in bad.iter().take(30) {
         note(&p, b.clone());
     }

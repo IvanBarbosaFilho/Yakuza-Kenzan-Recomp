@@ -101,8 +101,12 @@ hand once.
 - **An in-game settings menu,** a frame-rate counter and the original PS3 look on a key.
 - **Saves** in the port's folder, in the PS3's own format.
 - **Mods:** the launcher's **Mods** tab adds mod `.zip` files and turns them on or off (see [Mods](#mods)).
-- **Shaders ready from the first start:** the release ships the game's shaders already translated, and new ones
-  are built in the background, so the first session does not stutter while they are built.
+- **Shaders ready before you play:** the release ships the game's shaders already translated, and the launcher
+  builds them for your GPU right after the install (a progress bar on the Home page), so the game does not
+  stutter while they are built. New ones are built in the background as you play.
+- **Straight into the game:** **Start directly from now on** on the launcher's Home page (or *Open the launcher at
+  start* on the in-game menu's Display page) skips the launcher next time; it still opens for an update or after
+  a crash, and **Show the launcher again** turns it back on.
 - **English or Japanese** (Japanese edition): one button on the Home page switches the language.
 
 ### Keys

@@ -133,6 +133,10 @@ endif()
 if(WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/app.rc")
     target_sources(${PROJECT_NAME} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/app.rc")
 endif()
+# the UTF-8 code page manifest (a folder with an accent): CMake hands a .manifest source to the linker (/MANIFESTINPUT)
+if(WIN32)
+    target_sources(${PROJECT_NAME} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/kenzan.manifest")
+endif()
 
 # ---------------------------------------------------------------------------
 # macOS: an app bundle, so the system treats the game as a game

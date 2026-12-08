@@ -2264,6 +2264,7 @@ static struct {
     u64             pc_last_new, pc_last_save;   /* ps3_ft_now()                    */
     unsigned long long hits, misses, rejected, stored, spv_ns, fp_ns;
     unsigned long long pipes, pipe_ns, saves, save_ns, stats_at;
+    u64             last_save_ns;                /* how long the last save took     */
     char            dir[VK_SC_PATH];
 } s_sc;
 
@@ -2663,6 +2664,7 @@ static void vk_sc_save_pipelines(u32 why)
     free(data);
     const u64 t1 = ps3_ft_now();
     s_sc.save_ns += t1 - t0;
+    __atomic_store_n(&s_sc.last_save_ns, t1 - t0, __ATOMIC_RELAXED);
     if (PS3_FT_ON()) ps3_ft_span(PS3_FT_COMPILE, 5, kb, why, t0, t1);
     vk_pw_save();                              /* (stutter) the recipes, when they changed */
 }
@@ -2713,6 +2715,22 @@ static void vk_sc_save_wait(void)
         sched_yield();
 #endif
     }
+}
+
+/* (Dead Souls) the least time between two saves before shutdown: VK_SC_SAVE_GAP_NS, or 20x what the
+ * last save took, up to 2 minutes. A big cache on a slow CPU otherwise rewrote the whole file every
+ * 2 s. PS3RECOMP_VK_SC_SAVE_GAP_MS=<n> sets the least gap (0 = the old 2 s rule). */
+static u64 vk_sc_save_gap(void)
+{
+    static long long fixed = -2;
+    if (__builtin_expect(fixed == -2, 0)) { const char* e = getenv("PS3RECOMP_VK_SC_SAVE_GAP_MS");
+        fixed = (e && *e) ? atoll(e) : -1; }
+    if (fixed == 0) return VK_SC_SAVE_GAP_NS;
+    u64 g = __atomic_load_n(&s_sc.last_save_ns, __ATOMIC_RELAXED) * 20u;
+    if (fixed > 0 && g < (u64)fixed * 1000000ull) g = (u64)fixed * 1000000ull;
+    if (g < VK_SC_SAVE_GAP_NS) g = VK_SC_SAVE_GAP_NS;
+    if (g > 120000000000ull) g = 120000000000ull;
+    return g;
 }
 
 static void vk_sc_maybe_stats(const char* when)
@@ -2767,7 +2785,7 @@ static VkResult vk_sc_create_pipeline(const VkGraphicsPipelineCreateInfo* gci,
     if (r == VK_SUCCESS && s_sc.pc && t1 - t0 > 1000000ull) {
         s_sc.pc_new++;
         s_sc.pc_last_new = t1;
-        if (s_sc.pc_new >= VK_SC_SAVE_EVERY && t1 - s_sc.pc_last_save >= VK_SC_SAVE_GAP_NS) {
+        if (s_sc.pc_new >= VK_SC_SAVE_EVERY && t1 - s_sc.pc_last_save >= vk_sc_save_gap()) {
             vk_sc_save_async(0);
             vk_sc_maybe_stats("periodic");
         }
@@ -2780,6 +2798,7 @@ static void vk_sc_tick(void)
 {
     vk_pa_frame();                             /* (stutter) vk_pipe_async.inc */
     if (!s_sc.pc_new || ps3_ft_now() - s_sc.pc_last_new < VK_SC_IDLE_NS) return;
+    if (ps3_ft_now() - s_sc.pc_last_save < vk_sc_save_gap()) return;
     vk_sc_save_async(1);
     vk_sc_maybe_stats("idle");
 }
@@ -5133,6 +5152,29 @@ static VkFormat vk_eng_format(rsx_be_format f, u32* bpp)
     }
 }
 
+/* (kzf) The colour formats an engine render pass, pipeline and target can
+ * have, by index: 0 RGBA8 (what every pass had before), then the float
+ * targets -- X32 (Kenzan's Ganryu beach draws a 96x96 one every frame and
+ * samples it; refused, the pass read garbage and the screen flashed black),
+ * W16Z16Y16X16 and W32Z32Y32X32. Pipelines carry the index (vk_ev_in packs it
+ * above the colour count); the float ones are never multisampled. */
+#define VK_EFMT_N 4u
+static const VkFormat s_efmt_vk[VK_EFMT_N] = {
+    VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R32_SFLOAT,
+    VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R32G32B32A32_SFLOAT };
+static const rsx_be_format s_efmt_be[VK_EFMT_N] = {
+    RSX_BE_FMT_R8G8B8A8, RSX_BE_FMT_R32F, RSX_BE_FMT_R16G16B16A16F, RSX_BE_FMT_R32G32B32A32F };
+static u32 vk_efmt_of_vk(VkFormat f)
+{
+    for (u32 i = 0; i < VK_EFMT_N; i++) if (s_efmt_vk[i] == f) return i;
+    return VK_EFMT_N;
+}
+static u32 vk_efmt_of_be(rsx_be_format f)
+{
+    for (u32 i = 0; i < VK_EFMT_N; i++) if (s_efmt_be[i] == f) return i;
+    return VK_EFMT_N;
+}
+
 /* (perf) From a rotating cursor: with thousands of live textures a scan from 1
  * walked past every one of them for each new object. A freed handle is reused
  * only after the cursor has gone round, which also keeps a stale handle from
@@ -5609,9 +5651,8 @@ static u32 vk_eng_color_target_make(void* user, rsx_be_format fmt, u32 gw, u32 g
     const VkFormat vf = vk_eng_format(fmt, &bpp);
     scaled = scaled && s_res.on;
     const u32 w = scaled ? vk_res_px_x(gw) : gw, h = scaled ? vk_res_px(gh) : gh;   /* [res] the image ([wide] x apart) */
-    /* E1: the render pass is built for R8G8B8A8, so that is the one colour
-     * target format for now; FP16 HDR targets need their own pass. */
-    if (vf != VK_FORMAT_R8G8B8A8_UNORM || !w || !h || gw > 4096u || gh > 4096u || w > 16384u || h > 16384u) {
+    /* E1: R8G8B8A8, and (kzf) the float formats the render passes have */
+    if (vk_efmt_of_vk(vf) >= VK_EFMT_N || !w || !h || gw > 4096u || gh > 4096u || w > 16384u || h > 16384u) {
         VK_LOG("engine: colour target format %d %ux%u not supported yet\n", (int)fmt, w, h);
         return 0;
     }
@@ -5665,7 +5706,8 @@ static u32 vk_eng_color_target_create(void* user, rsx_be_format fmt, u32 w, u32 
     /* [res] the screen-space chain is scaled: whatever fits the display */
     const u32 hd = vk_eng_color_target_make(user, fmt, w, h, vk_res_fits(w, h), seed, seed_row_bytes);
     /* [aa] the display-size targets (the scene, the G-buffer) may be drawn multisampled */
-    if (hd && s_ms.n > 1u && w == s_vk.width && h == s_vk.height) s_eobj[hd].ms_elig = 1;
+    if (hd && s_ms.n > 1u && w == s_vk.width && h == s_vk.height &&
+        s_eobj[hd].fmt == VK_FORMAT_R8G8B8A8_UNORM) s_eobj[hd].ms_elig = 1;   /* (kzf) not the float ones */
     return hd;
 }
 
@@ -6568,6 +6610,7 @@ typedef struct vk_eng_pipe {
     VkShaderModule      vs, fs;
     rsx_be_render_state rs;
     u32                 nslots, stride, rt_count;
+    u32                 fi;                 /* (kzf) colour format index (s_efmt_vk) */
     /* By topology, then depth clamp (bit 0) and depth bias (bit 1): both
      * are pipeline state in Vulkan, encoder state in the engine; bit 2 [aa]:
      * the MSAA pass's (s_ms.n samples, its render pass). */
@@ -6631,6 +6674,8 @@ static void vk_pa_forget(vk_eng_pipe* P);
 
 static struct {
     VkRenderPass rp[RSX_BE_MAX_COLOR_TARGETS + 1];      /* by colour count */
+    VkRenderPass rpf[VK_EFMT_N][RSX_BE_MAX_COLOR_TARGETS + 1];   /* (kzf) the float formats' (index 0 unused) */
+    u8           fblend[VK_EFMT_N];                     /* (kzf) 1 blendable, 2 not: known with the pass */
     struct { u32 key[RSX_BE_MAX_COLOR_TARGETS + 1]; VkFramebuffer fb; } fb[VK_ENG_FB_CACHE];
     u32          fb_count;
     vk_image     scratch_depth;                          /* when no zeta is bound */
@@ -6677,16 +6722,37 @@ static void vk_eng_drop_framebuffers(void)
 
 /* The render pass for `n` RGBA8 colour attachments plus depth, LOAD/STORE in
  * GENERAL like the vtable path's: clears are separate operations. */
+static VkRenderPass vk_eng_render_pass_build(VkFormat cf, u32 n, VkRenderPass* out);
 static VkRenderPass vk_eng_render_pass(u32 n)
 {
     if (n < 1 || n > RSX_BE_MAX_COLOR_TARGETS) return VK_NULL_HANDLE;
     if (s_e2.rp[n]) return s_e2.rp[n];
     if (s_ms.n > 1u) (void)vk_ms_render_pass(n);   /* [aa] its MSAA twin beside it: the pipeline workers read both */
+    return vk_eng_render_pass_build(VK_FORMAT_R8G8B8A8_UNORM, n, &s_e2.rp[n]);
+}
+/* (kzf) the pass for `n` colour attachments of format index fi */
+static VkRenderPass vk_eng_render_pass_f(u32 fi, u32 n)
+{
+    if (!fi) return vk_eng_render_pass(n);
+    if (fi >= VK_EFMT_N || n < 1 || n > RSX_BE_MAX_COLOR_TARGETS) return VK_NULL_HANDLE;
+    if (s_e2.rpf[fi][n]) return s_e2.rpf[fi][n];
+    if (!s_e2.fblend[fi]) {
+        VkFormatProperties fp;
+        memset(&fp, 0, sizeof fp);
+        pvkGetPhysicalDeviceFormatProperties(s_vk.phys, s_efmt_vk[fi], &fp);
+        s_e2.fblend[fi] = (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT) ? 1u : 2u;
+        VK_LOG("engine: float colour targets (format %u)%s\n", (unsigned)s_efmt_vk[fi],
+               s_e2.fblend[fi] == 1u ? "" : ": not blendable here, drawn without blending");
+    }
+    return vk_eng_render_pass_build(s_efmt_vk[fi], n, &s_e2.rpf[fi][n]);
+}
+static VkRenderPass vk_eng_render_pass_build(VkFormat cf, u32 n, VkRenderPass* out)
+{
     VkAttachmentDescription att[RSX_BE_MAX_COLOR_TARGETS + 1];
     VkAttachmentReference   cref[RSX_BE_MAX_COLOR_TARGETS];
     for (u32 i = 0; i <= n; i++) {
         att[i] = (VkAttachmentDescription){
-            .format = (i < n) ? VK_FORMAT_R8G8B8A8_UNORM : s_vk.depth_format,
+            .format = (i < n) ? cf : s_vk.depth_format,
             .samples = VK_SAMPLE_COUNT_1_BIT,
             .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
             .stencilLoadOp = (i < n) ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_LOAD,
@@ -6719,9 +6785,9 @@ static VkRenderPass vk_eng_render_pass(u32 n)
         sub.inputAttachmentCount = n; sub.pInputAttachments = iref;
         rci.dependencyCount = 1; rci.pDependencies = &self;
     }
-    if (pvkCreateRenderPass(s_vk.device, &rci, NULL, &s_e2.rp[n]) != VK_SUCCESS)
-        s_e2.rp[n] = VK_NULL_HANDLE;
-    return s_e2.rp[n];
+    if (pvkCreateRenderPass(s_vk.device, &rci, NULL, out) != VK_SUCCESS)
+        *out = VK_NULL_HANDLE;
+    return *out;
 }
 
 /* Tables carried from the Metal backend, itself copied from the D3D12 live
@@ -6907,7 +6973,8 @@ static u32 vk_eng_pipeline_create_body(void* user, const char* vs_hlsl, const ch
     (void)user;
     /* Same gate as Metal: no guest programs, no engine pipelines. */
     if (!s_g.on || !vs_hlsl || !ps_hlsl || !rs || !layout || !vertex_stride) return 0;
-    if (rt_fmt != RSX_BE_FMT_R8G8B8A8) {
+    const u32 efi = vk_efmt_of_be(rt_fmt);                /* (kzf) */
+    if (efi >= VK_EFMT_N) {
         if (!(s_e2.warned & 1u)) { VK_LOG("engine: colour format %d not supported yet\n", (int)rt_fmt); s_e2.warned |= 1u; }
         return 0;
     }
@@ -6994,6 +7061,7 @@ static u32 vk_eng_pipeline_create_body(void* user, const char* vs_hlsl, const ch
     P->nslots = layout->count;
     P->stride = vertex_stride;
     P->rt_count = rt_count;
+    P->fi = efi;                                            /* (kzf) */
     P->cube_mask = vk_eng_decl_mask(ps_hlsl, "TextureCube");
     P->vol_mask  = vk_eng_decl_mask(ps_hlsl, "Texture3D");
     P->used = 1;
@@ -7188,10 +7256,13 @@ static VkResult vk_eng_variant_build(const vk_ev_in* in, VkPipeline* out, int bg
     /* [aa] vk_idx bit 2: the MSAA pass's variant (its render pass, s_ms.n samples) */
     const int msv = (vk_idx & 4u) != 0;
     if (msv && s_ms.n < 2u) return VK_ERROR_INITIALIZATION_FAILED;   /* a recipe of another MSAA setting */
-    if (!bg) rp = msv ? (vk_eng_render_pass(in->rt_count) ? vk_ms_render_pass(in->rt_count) : VK_NULL_HANDLE)
-                      : vk_eng_render_pass(in->rt_count);
-    else if (in->rt_count >= 1 && in->rt_count <= RSX_BE_MAX_COLOR_TARGETS)
-        rp = msv ? s_ms.rp[in->rt_count] : s_e2.rp[in->rt_count];
+    /* (kzf) rt_count: the colour count, the format index above it */
+    const u32 rtn = in->rt_count & 0xFFu, fi = in->rt_count >> 8;
+    if (fi >= VK_EFMT_N || (fi && msv)) return VK_ERROR_INITIALIZATION_FAILED;
+    if (!bg) rp = msv ? (vk_eng_render_pass(rtn) ? vk_ms_render_pass(rtn) : VK_NULL_HANDLE)
+                      : vk_eng_render_pass_f(fi, rtn);
+    else if (rtn >= 1 && rtn <= RSX_BE_MAX_COLOR_TARGETS)
+        rp = msv ? s_ms.rp[rtn] : fi ? s_e2.rpf[fi][rtn] : s_e2.rp[rtn];
     if (!rp || in->nslots > VK_GUEST_ATTRS || !in->vs || !in->fs || topo_idx >= VK_ENG_TOPOLOGIES || vk_idx > 7u)
         return VK_ERROR_INITIALIZATION_FAILED;
     const rsx_be_render_state* rs = in->rs;
@@ -7269,7 +7340,7 @@ static VkResult vk_eng_variant_build(const vk_ev_in* in, VkPipeline* out, int bg
      * PS3RECOMP_VK_MRT_MASK=0: target A's state everywhere (old behaviour). */
     const int mrt_mode = vk_mrt_mode();
     VkPipelineColorBlendAttachmentState cba[RSX_BE_MAX_COLOR_TARGETS];
-    for (u32 r = 0; r < in->rt_count; r++) {
+    for (u32 r = 0; r < rtn; r++) {
         VkColorComponentFlags twm = wm;
         int tblend = rs->blend_enable != 0;
         if (r > 0 && mrt_mode && s_vk_indep_blend) {
@@ -7281,6 +7352,7 @@ static VkResult vk_eng_variant_build(const vk_ev_in* in, VkPipeline* out, int bg
             if (nib & 8u) twm |= VK_COLOR_COMPONENT_B_BIT;
             tblend = (rs->blend_mrt >> r) & 1u;
         }
+        if (fi && s_e2.fblend[fi] == 2u) tblend = 0;          /* (kzf) the format cannot blend here */
         cba[r] = (VkPipelineColorBlendAttachmentState){
             .blendEnable = tblend ? VK_TRUE : VK_FALSE,
             .srcColorBlendFactor = vk_gcm_blend_factor(rs->sf_rgb),
@@ -7306,7 +7378,7 @@ static VkResult vk_eng_variant_build(const vk_ev_in* in, VkPipeline* out, int bg
     }
     VkPipelineColorBlendStateCreateInfo cb = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
-        .attachmentCount = in->rt_count, .pAttachments = cba };
+        .attachmentCount = rtn, .pAttachments = cba };
     VkDynamicState dyn[4] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
                               VK_DYNAMIC_STATE_STENCIL_REFERENCE, VK_DYNAMIC_STATE_DEPTH_BIAS };
     VkPipelineDynamicStateCreateInfo dy = {
@@ -7330,7 +7402,7 @@ static void vk_ev_from(const vk_eng_pipe* P, u32 topo_idx, u32 vk_idx, int neg, 
     in->vs = __atomic_load_n(&P->vs, __ATOMIC_ACQUIRE);
     in->fs = neg ? __atomic_load_n(&P->fs_neg, __ATOMIC_ACQUIRE) : __atomic_load_n(&P->fs, __ATOMIC_ACQUIRE);
     in->rs = &P->rs;
-    in->nslots = P->nslots; in->stride = P->stride; in->rt_count = P->rt_count;
+    in->nslots = P->nslots; in->stride = P->stride; in->rt_count = P->rt_count | (P->fi << 8);   /* (kzf) */
     in->sblend = P->sblend; in->fbf_in = P->fbf_in;
     in->topo_idx = topo_idx; in->vk_idx = vk_idx; in->neg = neg ? 1u : 0u;
 }
@@ -7340,7 +7412,7 @@ static void vk_ev_from(const vk_eng_pipe* P, u32 topo_idx, u32 vk_idx, int neg, 
 static VkPipeline vk_eng_variant_now(vk_eng_pipe* P, u32 topo_idx, u32 vk_idx, int neg, VkPipeline* slotp)
 {
     if (neg && !P->fs_neg) return VK_NULL_HANDLE;
-    VkRenderPass rp = vk_eng_render_pass(P->rt_count);
+    VkRenderPass rp = vk_eng_render_pass_f(P->fi, P->rt_count);   /* (kzf) */
     if (!rp || P->nslots > VK_GUEST_ATTRS) return VK_NULL_HANDLE;
     vk_ev_in in;
     vk_ev_from(P, topo_idx, vk_idx, neg, &in);
@@ -7376,6 +7448,9 @@ static void vk_eng2_shutdown(void* user)
     vk_eng_drop_framebuffers();
     for (u32 n = 0; n <= RSX_BE_MAX_COLOR_TARGETS; n++)
         if (s_e2.rp[n]) pvkDestroyRenderPass(s_vk.device, s_e2.rp[n], NULL);
+    for (u32 f = 1; f < VK_EFMT_N; f++)                    /* (kzf) */
+        for (u32 n = 0; n <= RSX_BE_MAX_COLOR_TARGETS; n++)
+            if (s_e2.rpf[f][n]) pvkDestroyRenderPass(s_vk.device, s_e2.rpf[f][n], NULL);
     vk_destroy_image(&s_e2.scratch_depth);
     vk_destroy_buffer(&s_e2.indices);
     memset(&s_e2, 0, sizeof s_e2);
@@ -8625,6 +8700,12 @@ static void vk_eng_draw_ex_body(rsx_topology topology, const void* vertices, VkB
     if (!rt0) return;
     for (u32 i = 1; i < n; i++)
         if (!vk_eng_get(s_eng_bound.rt[i], VK_ENG_COLOR)) return;
+    /* (kzf) a pipeline's render pass has its targets' format */
+    for (u32 i = 0; i < n; i++)
+        if (s_eobj[s_eng_bound.rt[i]].fmt != s_efmt_vk[P->fi]) {
+            if (!(s_e2.warned & 64u)) { VK_LOG("engine: a draw's targets are not its pipeline's format: skipped\n"); s_e2.warned |= 64u; }
+            return;
+        }
     vk_rtd_note(s_eng_bound.rt, n);
     vk_rtd_note_tex(s_e2.tex, s_e2.tex_mask);
     const u32 w = rt0->w, h = rt0->h;
@@ -8669,7 +8750,7 @@ static void vk_eng_draw_ex_body(rsx_topology topology, const void* vertices, VkB
     const u32 vk_idx = ((s_e2.depth_clamp && s_vk_depth_clamp_ok) ? 1u : 0u) | (use_bias ? 2u : 0u) |
                        (msn > 1u ? 4u : 0u);                                  /* [aa] the MSAA variant */
     VkPipeline pipe = vk_eng_variant(P, (u32)topology - 1u, vk_idx);
-    VkRenderPass rp = msn > 1u ? vk_ms_render_pass(n) : vk_eng_render_pass(n);
+    VkRenderPass rp = msn > 1u ? vk_ms_render_pass(n) : vk_eng_render_pass_f(P->fi, n);   /* (kzf) */
     VkFramebuffer fb = msn > 1u ? vk_ms_framebuffer(rp, s_eng_bound.rt, n, zfit, s_eng_bound.depth, w, h)
                                 : vk_eng_framebuffer(rp, s_eng_bound.rt, n, dview, dkey, w, h);
     if (!pipe || !rp || !fb) return;
@@ -9685,7 +9766,8 @@ static u32 vk_eng_color_snapshot(void* user, u32 surface)
 {
     const vk_eng_obj* s = vk_eng_get(surface, VK_ENG_COLOR);
     if (!s) return 0;
-    if (s->fmt != VK_FORMAT_R8G8B8A8_UNORM) return 0;     /* the one target format (E1) */
+    const u32 sfi = vk_efmt_of_vk(s->fmt);                 /* (kzf) the copy has the target's format */
+    if (sfi >= VK_EFMT_N) return 0;
     u32 dst = 0, slot = VK_CSNAP_MAX;
     for (u32 i = 0; i < s_csnap_count; i++)
         if (s_csnap[i].src == surface) {
@@ -9714,7 +9796,8 @@ static u32 vk_eng_color_snapshot(void* user, u32 surface)
                 rsx_lim_cap(RSX_LIM_VK_CSNAP, VK_CSNAP_MAX); rsx_lim_use(RSX_LIM_VK_CSNAP, s_csnap_count);
             }
         }
-        if (!(dst = vk_pass_color(user, s->gw, s->gh, s->scaled, VK_TAG_CSNAP))) return 0;   /* [res] its image is s's size */
+        if (!(dst = vk_eng_color_target_make(user, s_efmt_be[sfi], s->gw, s->gh, s->scaled, NULL, 0))) return 0;   /* [res] its image is s's size */
+        s_eobj[dst].tag = VK_TAG_CSNAP;
         s_csnap[slot].src = surface;
         s_csnap[slot].dst = dst;
     }

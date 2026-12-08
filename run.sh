@@ -99,13 +99,15 @@ run() { if [ -n "${KZ_TIMEOUT:-}" ]; then timeout -s KILL "$KZ_TIMEOUT" "$BIN" "
 cd "$W"
 # Test runs (KZ_TIMEOUT) log to last_test_*: a player session may be open and writing last_run_*.
 LOG=last_run; [ -n "${KZ_TIMEOUT:-}" ] && LOG=last_test; export LOG
-if [ -n "${IN_NIX_SHELL:-}" ]; then run >"$W/logs/${LOG}_out.txt" 2>"$W/logs/${LOG}_err.txt"
+if [ -n "${IN_NIX_SHELL:-}" ]; then run >"$W/logs/${LOG}_out.txt" 2>"$W/logs/${LOG}_err.txt"; rc=$?
 else export -f run; export BIN EBOOT KZ_TIMEOUT W
-  nix-shell "$D/../shell.nix" --run 'run >"$W/logs/${LOG}_out.txt" 2>"$W/logs/${LOG}_err.txt"' 2>/dev/null; fi
-echo "exit=$?  logs: $W/logs/${LOG}_{out,err}.txt"
+  nix-shell "$D/../shell.nix" --run 'run >"$W/logs/${LOG}_out.txt" 2>"$W/logs/${LOG}_err.txt"' 2>/dev/null; rc=$?; fi
+echo "exit=$rc  logs: $W/logs/${LOG}_{out,err}.txt"
 # A session without KZ_TIMEOUT (a player's run) keeps its own copy: later test runs overwrite last_run_*.
 if [ -z "${KZ_TIMEOUT:-}" ]; then
   ts=$(date +%Y%m%d-%H%M%S); mkdir -p "$W/logs/player"
   cp "$W/logs/last_run_err.txt" "$W/logs/player/$ts-err.txt"; cp "$W/logs/last_run_out.txt" "$W/logs/player/$ts-out.txt"
   echo "player logs: $W/logs/player/$ts-{out,err}.txt"
 fi
+# the game's own exit status (the launcher's direct start opens its window after a failure)
+exit $rc

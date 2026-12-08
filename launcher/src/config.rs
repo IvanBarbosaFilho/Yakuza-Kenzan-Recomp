@@ -222,3 +222,54 @@ impl Settings {
 pub fn label_of(list: &[Choice], value: &str) -> &'static str {
     list.iter().find(|c| c.value == value).map(|c| c.label).unwrap_or("?")
 }
+
+/// The game's settings file: %APPDATA%\\kenzan-port\\settings.ini on Windows, else
+/// $XDG_CONFIG_HOME/kenzan-port/settings.ini (~/.config): the engine's in-game menu (vk_overlay.cpp) writes it.
+pub fn game_ini_path() -> std::path::PathBuf {
+    use std::path::PathBuf;
+    #[cfg(windows)]
+    let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+    #[cfg(not(windows))]
+    let base = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("kenzan-port").join("settings.ini")
+}
+
+/// (2026-12-07) KZ_SKIP_LAUNCHER=1 in the game's settings file: the launcher starts the game without its window
+/// (main.rs). Home's "Start directly" sets it; the game's F2 menu (Display -> Open the launcher at start) clears it.
+pub fn skip_launcher() -> bool {
+    game_ini_value("KZ_SKIP_LAUNCHER").map(|v| v == "1").unwrap_or(false)
+}
+pub fn set_skip_launcher(on: bool) -> std::io::Result<()> {
+    update_game_ini(&[("KZ_SKIP_LAUNCHER".to_string(), if on { "1" } else { "0" }.to_string())])
+}
+
+/// One key's value in the game's settings file.
+fn game_ini_value(key: &str) -> Option<String> {
+    let t = std::fs::read_to_string(game_ini_path()).ok()?;
+    t.lines().filter_map(|l| l.split_once('=')).filter(|(k, _)| k.trim() == key).last().map(|(_, v)| v.trim().to_string())
+}
+
+/// Set these keys in the game's settings file, keeping every other line as it is.
+fn update_game_ini(kv: &[(String, String)]) -> std::io::Result<()> {
+    let path = game_ini_path();
+    let old = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut done = vec![false; kv.len()];
+    let mut out = String::new();
+    for line in old.lines() {
+        let key = line.split_once('=').map(|(k, _)| k.trim()).unwrap_or("");
+        if let Some(i) = kv.iter().position(|(k, _)| k == key) {
+            out.push_str(&format!("{}={}\n", kv[i].0, kv[i].1));
+            done[i] = true;
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    for (i, (k, v)) in kv.iter().enumerate() {
+        if !done[i] { out.push_str(&format!("{}={}\n", k, v)); }
+    }
+    if let Some(dir) = path.parent() { let _ = std::fs::create_dir_all(dir); }
+    std::fs::write(path, out)
+}

@@ -7104,6 +7104,32 @@ static u32 sink_bind_vertex_textures(
         rsx_dsp_get_vertex_texture(&g.rsx, u, &vt);
         eng_decode_sampler(vt.filter, vt.wrap, vt.control0, &samplers[u]);
         samplers[u].border = eng_border_class(vt.format, vt.border_color);
+        /* (kzf) a render target at that address: the GPU's pixels, as a
+         * fragment unit reads them (guest memory never sees them). Kenzan's
+         * Ganryu beach draws its sea's 96x96 X32 height map every frame and
+         * the sea mesh displaces its vertices by it through TXL; read from
+         * guest memory the vertices flew off as huge black polygons. The
+         * target whose size matches the texture, else the newest. */
+        int rt = -1;
+        if (eng_surface_maybe(vt.location, vt.offset))
+            for (u32 i = 0; i < g.n_surfaces; i++) {
+                if (!g.surfaces[i].handle || g.surfaces[i].location != vt.location ||
+                    g.surfaces[i].offset != vt.offset) continue;
+                if (rt < 0) { rt = (int)i; continue; }
+                const int fits = g.surfaces[i].w == vt.width && g.surfaces[i].h == vt.height;
+                const int best_fits = g.surfaces[rt].w == vt.width && g.surfaces[rt].h == vt.height;
+                if (fits > best_fits || (fits == best_fits && g.surfaces[i].stamp > g.surfaces[rt].stamp)) rt = (int)i;
+            }
+        if (rt >= 0) {
+            s_tex_volatile = 1;
+            const u32 src = g.surfaces[rt].handle;
+            const u32 view = g.be->surface_view ? g.be->surface_view(g.be->user, src, 0xAAE4u, vt.format) : 0;
+            textures[u] = view ? view : src;
+            { static u32 said; if (said++ < 8)
+                fprintf(stderr, "[rsx engine] vertex unit %u (fmt 0x%02X %ux%u) reads the render target at %u:0x%08X (%ux%u fmt %d)\n",
+                        u, vt.format, vt.width, vt.height, vt.location, vt.offset,
+                        g.surfaces[rt].w, g.surfaces[rt].h, (int)g.surfaces[rt].fmt); }
+        } else
         /* A vertex unit has no crossbar, so its remap is the identity. */
         textures[u] = eng_texture_slot(vt.location, vt.offset, vt.format,
                                        vt.width, vt.height, vt.mipmaps,

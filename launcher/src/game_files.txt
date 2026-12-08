@@ -240,7 +240,7 @@ bin/auth/c05_0040/bgm.cvm	6651904	a826cfb8c6a8640d	-	-
 bin/auth/c05_0040/c05_0040.par	1968128	507d0a9b7feff59e	1990656	498f9ba94aaec312
 bin/auth/c05_0040/voice.cvm	69632	a87bc05e57a98159	-	-
 bin/auth/c05_0050/bgm.cvm	12564480	f2af778a03f8c468	-	-
-bin/auth/c05_0050/c05_0050.par	8503296	f07da2daf6be3bc3	8581120	9b35293dd8c17a31
+bin/auth/c05_0050/c05_0050.par	8503296	f07da2daf6be3bc3	8581120	9b35293dd8c17a31,83a3870b01e79744
 bin/auth/c05_0050/voice.cvm	2748416	94a607c6ce58cac6	-	-
 bin/auth/c05_0060/bgm.cvm	3031040	16fe985af89c7232	-	-
 bin/auth/c05_0060/c05_0060.par	3090432	8e5cd6baf568bd80	3117056	4d0081aefee6f2b5
@@ -580,7 +580,7 @@ bin/auth/c26_0010/c26_0010.par	34816	7b9564030bb791f0	-	-
 bin/auth/c26_0010_r/bgm.cvm	4495360	063de9ee062c3150	-	-
 bin/auth/c26_0010_r/c26_0010_r.par	2285568	6e92401703f9e638	-	-
 bin/auth/c26_0020/bgm.cvm	10727424	66f0541891933521	-	-
-bin/auth/c26_0020/c26_0020.par	7352320	a2b798bc298fe578	7403520	95d9199654d18a85
+bin/auth/c26_0020/c26_0020.par	7352320	a2b798bc298fe578	7403520	95d9199654d18a85,08d8635919d5ba1b
 bin/auth/c26_0020/voice.cvm	1689600	cbe037751ba99799	-	-
 bin/auth/c26_0030/bgm.cvm	8640512	91d50c71cecabf85	-	-
 bin/auth/c26_0030/c26_0030.par	9080832	e3fff1f527aefc66	9148416	cb618ee8f133c7f9
@@ -2828,7 +2828,7 @@ bin/movie/c12_0120.sfd	1353814016	842b43c86b1ae7da	-	-
 bin/movie/c23_0010.sfd	234137600	955def3408c37082	-	-
 bin/movie/c26_0010.sfd	66115584	7ee08b5b91a12ecc	-	-
 bin/movie/title_loop.sfd	264603648	f3cab548c469c330	-	-
-bin/pausepar/pause.par	30797824	f35c0898bd4334f6	33925120	9515d6278170e630
+bin/pausepar/pause.par	30797824	f35c0898bd4334f6	33925120	9515d6278170e630,89bff279a1d38006
 bin/physics/characterproxy_ps3.hkx	28544	051426e6487a23ea	-	-
 bin/physics/characterproxy_w32.hkx	28544	ee72937202c955d0	-	-
 bin/physics/characterproxy_xml.hkx	131864	2074720626d1f9a5	-	-
@@ -5627,7 +5627,7 @@ bin/stage/test_tmp/cmn/test_0001_gmd_cmn/test_0001.gmd	24576	e019468c82ee87bd	-	
 bin/stage/test_tmp/cmn/test_0001_gmd_cmn/test_0001_ps3.hkx	28864	35e6f10df241b152	-	-
 bin/stage/test_tmp/cmn/test_0001_gmd_cmn/test_0001_w32.hkx	28880	6d3ed0730011e899	-	-
 bin/stage/test_tmp/cmn/test_0001_tex_cmn.par	290816	aebc93e58bcad62c	-	-
-bin/wdr_par/wdr.par	5611520	ac542577057c8996	17180672	1a298f5dbc2b02c0
+bin/wdr_par/wdr.par	5611520	ac542577057c8996	17180672	1a298f5dbc2b02c0,d1581ce25847eb31
 bin/yact/yact_all.par	255838208	3cbe0e1361bf8917	-	-
 bin/yact/yactplaydata.par	53248	957d2b0e7417b414	55296	d92a15ee38e793fa
 bin/yact/yactplaydata_taiken.par	28672	65761e8e738a9033	-	-

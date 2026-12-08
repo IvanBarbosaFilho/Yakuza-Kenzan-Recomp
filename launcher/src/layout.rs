@@ -127,6 +127,12 @@ impl Layout {
 
     /// The command that plays the game with `env` (the launcher's settings) applied.
     pub fn play_command(&self, fps: &str, env: &[(String, String)]) -> Result<Command, String> {
+        self.game_command(fps, env, "last_run")
+    }
+
+    /// The game's command line with its logs in logs/<log>_{out,err}.txt (the shader step keeps the
+    /// player's last_run_* logs).
+    pub fn game_command(&self, fps: &str, env: &[(String, String)], log: &str) -> Result<Command, String> {
         let lang = crate::lang::get(&self.data);
         // English over the untouched game: the translation layer (engine ppu_fs_loose_mods.h)
         let tr = crate::lang::translation_dir(&self.data);
@@ -169,8 +175,8 @@ impl Layout {
             .unwrap_or_else(|_| w.join("cache"))
             .join("kenzan-port/spirv");
         let _ = fs::create_dir_all(&cache);
-        let out = fs::File::create(w.join("logs/last_run_out.txt")).map_err(|e| e.to_string())?;
-        let err = fs::File::create(w.join("logs/last_run_err.txt")).map_err(|e| e.to_string())?;
+        let out = fs::File::create(w.join(format!("logs/{log}_out.txt"))).map_err(|e| e.to_string())?;
+        let err = fs::File::create(w.join(format!("logs/{log}_err.txt"))).map_err(|e| e.to_string())?;
         #[cfg(windows)]
         let mut cmd = {
             use std::os::windows::process::CommandExt;

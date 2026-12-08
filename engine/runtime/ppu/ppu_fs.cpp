@@ -231,6 +231,21 @@ static char  g_dir_path[FS_MAX][1024];   /* host path per open dir (for readdir 
 
 /* PS3RECOMP_LIMITS: open descriptors (the highest one in use) and a full table. */
 static ps3_lim s_lim_fds = PS3_LIM_INIT("fs_fds", FS_MAX - 3);
+/* (2026-12-08) Windows: the game's files are unbuffered. The UCRT's buffered FILE (linked in, /MT) returns stale
+ * bytes for a read that steps back a little after a large one: the motion files' 2 KB re-reads after a seek
+ * came back as the data of an earlier read (8 of 1514 reads of motion/appendadventure.par, the same 8 in Wine
+ * and on Windows), the animation data got corrupted and entering Rakugaicho at night crashed (LIST-6).
+ * Reproduced outside the game with that read sequence: 8 wrong buffered, 0 unbuffered. Must be called before
+ * any I/O on the stream. glibc's buffer is right; Linux keeps it. */
+static void fs_nobuf(FILE* f)
+{
+#ifdef _WIN32
+    if (f) setvbuf(f, nullptr, _IONBF, 0);
+#else
+    (void)f;
+#endif
+}
+
 static int fd_alloc_file(FILE* f)
 {
     for (int i = 3; i < FS_MAX; i++) if (!g_files[i] && !g_dirs[i]) {
@@ -298,6 +313,7 @@ static void cellFsOpen(ppu_context* ctx)
                           ? ((flags & CELL_FS_O_APPEND) ? "ab" : "wb")
                           : "rb";
     FILE* f = fdopen(hfd, fmode);
+    fs_nobuf(f);
     if (!f) {
         close(hfd);
         ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return;
@@ -371,6 +387,7 @@ static void cellFsSdataOpen(ppu_context* ctx)
         ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_ENOENT; return;
     }
     FILE* f = fdopen(hfd, "rb");
+    fs_nobuf(f);
     if (!f) { close(hfd); ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
     /* If the file IS still NPD-encrypted, we can't serve it plaintext here --
      * warn loudly rather than hand back ciphertext the title will choke on.
@@ -397,6 +414,7 @@ static void cellFsSdataOpen(ppu_context* ctx)
         char dmagic[4] = {0};
         if (dec_sz >= 4) memcpy(dmagic, dec, 4);
         FILE* tf = tmpfile();
+        fs_nobuf(tf);
         if (!tf || fwrite(dec, 1, dec_sz, tf) != dec_sz) {
             if (tf) fclose(tf); free(dec);
             ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return;
@@ -449,12 +467,65 @@ static void cellFsClose(ppu_context* ctx)
  * where the handler can commit it. Read-then-write rather than a plain store so
  * nothing already in the buffer is disturbed. */
 extern "C" { extern void (*g_vm_host_io_hook)(uint32_t ea, uint32_t len, int end); }   /* ppu_loader.cpp */
+
+/* 64-bit file positions. ftell/fseek take a `long`, which is 32 bits on Windows (LLP64) and 64 on
+ * Linux: a position past 2 GB was cut on Windows only. The AIO path below already used these. */
+#ifdef _WIN32
+#  define FS_TELL64(f)            ((int64_t)_ftelli64(f))
+#  define FS_SEEK64(f, off, wh)   _fseeki64((f), (__int64)(off), (wh))
+#else
+#  define FS_TELL64(f)            ((int64_t)ftello(f))
+#  define FS_SEEK64(f, off, wh)   fseeko((f), (off_t)(off), (wh))
+#endif
+
+/* PS3_FS_WATCH=<guest addr>,<len>: log every read whose destination overlaps [addr, addr+len): the
+ * guest path, the file offset, the size and the bytes that landed in the range (first 32). Made to
+ * find which file fills a structure the game later finds corrupted; compare the same run on Linux
+ * and on Windows. Off when unset. */
+static void fs_watch(int fd, uint32_t buf, size_t n, int64_t fpos, const char* path)
+{
+    static int s_init = 0; static uint32_t s_lo = 0, s_len = 0;
+    if (!s_init) {
+        const char* e = getenv("PS3_FS_WATCH");
+        if (e && *e) {
+            char* q = nullptr;
+            s_lo = (uint32_t)strtoul(e, &q, 0);
+            s_len = (q && *q == ',') ? (uint32_t)strtoul(q + 1, nullptr, 0) : 0x1000u;
+        }
+        s_init = 1;
+    }
+    if (!s_len || !n || !vm_base) return;
+    const uint64_t a = buf, b = (uint64_t)buf + n, lo = s_lo, hi = (uint64_t)s_lo + s_len;
+    if (b <= lo || a >= hi) return;
+    const uint32_t from = (uint32_t)(a > lo ? a : lo);
+    const uint32_t take = (uint32_t)(((b < hi ? b : hi) - from) < 32 ? ((b < hi ? b : hi) - from) : 32);
+    char hex[3 * 32 + 1] = "";
+    for (uint32_t i = 0; i < take; i++) snprintf(hex + 3 * i, 4, "%02X ", vm_base[from + i]);
+    fprintf(stderr, "[fs-watch] fd=%d '%s' file+0x%llX size=0x%zX -> guest 0x%08X..0x%08X; at 0x%08X: %s\n",
+            fd, path && *path ? path : "?", (unsigned long long)fpos, n, buf, (uint32_t)b, from, hex);
+}
 static inline void fs_prefault(uint32_t buf, uint64_t len)
 {
     if (!vm_base || !len) return;
     volatile uint8_t* p = (volatile uint8_t*)(vm_base + buf);
     for (uint64_t o = 0; o < len; o += 0x1000) p[o] = p[o];
     p[len - 1] = p[len - 1];
+}
+
+/* PS3_FS_READLOG=1: every read (cellFsRead, AIO) as "[rdlog] <n> <kind> '<path>' off=<file pos> size=<got>
+ * dst=<guest addr> h=<FNV-1a 64 of the bytes in guest memory after the language layer>", to diff one run on
+ * Linux against the same run on Windows/Wine (the Windows-only crash, 2026-12-08). Off when unset. */
+static void fs_readlog(const char* kind, int fd, uint64_t off, uint32_t dst, size_t n)
+{
+    static int s_on = -1;
+    if (s_on < 0) { const char* e = getenv("PS3_FS_READLOG"); s_on = (e && *e && *e != '0') ? 1 : 0; }
+    if (!s_on) return;
+    static std::atomic<uint64_t> s_n{0};
+    uint64_t h = 1469598103934665603ull;
+    for (size_t i = 0; i < n; i++) { h ^= vm_base[(size_t)dst + i]; h *= 1099511628211ull; }
+    fprintf(stderr, "[rdlog] %llu %s '%s' off=%llu size=%zu dst=0x%08X h=%016llx\n",
+            (unsigned long long)s_n.fetch_add(1), kind, (fd >= 0 && fd < FS_MAX && g_fd_path[fd]) ? g_fd_path[fd] : "?",
+            (unsigned long long)off, n, dst, (unsigned long long)h);
 }
 
 static void cellFsRead(ppu_context* ctx)
@@ -465,7 +536,7 @@ static void cellFsRead(ppu_context* ctx)
     uint32_t nread_ptr = (uint32_t)ctx->gpr[6];
     if (fd < 0 || fd >= FS_MAX || !g_files[fd]) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
     uint64_t raw_nbytes = ctx->gpr[5];
-    long fpos_before = ftell(g_files[fd]);
+    const int64_t fpos_before = FS_TELL64(g_files[fd]);
     if (ppu_vm_size && (uint64_t)buf + nbytes > ppu_vm_size) nbytes = ppu_vm_size - buf;
     void (*const io_hook)(uint32_t, uint32_t, int) = g_vm_host_io_hook;
     if (io_hook) io_hook(buf, (uint32_t)nbytes, 0);
@@ -473,6 +544,8 @@ static void cellFsRead(ppu_context* ctx)
     size_t n = fread(vm_base + buf, 1, (size_t)nbytes, g_files[fd]);   /* raw bytes, no swap */
     if (io_hook) io_hook(buf, (uint32_t)nbytes, 1);
     if (fpos_before >= 0) lang_apply(fd, (uint64_t)fpos_before, vm_base + buf, n);
+    fs_readlog("read", fd, (uint64_t)fpos_before, buf, n);
+    fs_watch(fd, buf, n, fpos_before, fd < FS_MAX ? g_fd_path[fd] : nullptr);
     /* PS3_FSLOG_EOF=<fd>,<bytes>: report end-of-file past <bytes> on one descriptor.
      * The intro cinematic is 28 seconds and this port renders it at a few frames
      * a second, so it cannot be watched to its end -- truncating the stream makes
@@ -488,16 +561,16 @@ static void cellFsRead(ppu_context* ctx)
           n = 0;
       } }
     kz_fs_slow_read(n);       /* KZ_FS_READ_DELAY_MS / KZ_FS_READ_MBPS: a slow disk (tests) */
-    if (g_fd_usm[fd] && getenv("PS3_FSLOG_READS")) fprintf(stderr, "[USMRD] READ usm fd=%d nbytes=%llu -> %zu magic=%02X%02X%02X%02X pos=%ld lr=0x%08X\n", fd, (unsigned long long)nbytes, n, vm_base[buf], vm_base[buf+1], vm_base[buf+2], vm_base[buf+3], fpos_before, (uint32_t)ctx->lr);
+    if (g_fd_usm[fd] && getenv("PS3_FSLOG_READS")) fprintf(stderr, "[USMRD] READ usm fd=%d nbytes=%llu -> %zu magic=%02X%02X%02X%02X pos=%lld lr=0x%08X\n", fd, (unsigned long long)nbytes, n, vm_base[buf], vm_base[buf+1], vm_base[buf+2], vm_base[buf+3], (long long)fpos_before, (uint32_t)ctx->lr);
     /* PS3_FSLOG_READS=<fd>: log every read on one descriptor. PS3_FSLOG caps at 20
      * lines and they are all spent before a movie ever opens, so it cannot
      * answer "is the streamer reading the .avi". */
     { static std::atomic<int> wfd = -2;
       if (wfd == -2) { const char* e = getenv("PS3_FSLOG_READS"); wfd = e ? atoi(e) : -1; }
       if (wfd >= 0 && fd == wfd)
-          fprintf(stderr, "[fsread] fd=%d want=%llu got=%zu pos=%ld\n",
-                  fd, (unsigned long long)nbytes, n, fpos_before); }
-    if (getenv("PS3_FSLOG")) { static int _fd=0; if(PS3_LOG_FIRST(_fd, 20)) fprintf(stderr,"[FSDBG] fd=%d raw_nbytes=0x%llX clamped=0x%llX buf=0x%08X fpos_before=%ld n=%zu eof=%d err=%d\n", fd,(unsigned long long)raw_nbytes,(unsigned long long)nbytes,buf,fpos_before,n,feof(g_files[fd]),ferror(g_files[fd])); }
+          fprintf(stderr, "[fsread] fd=%d want=%llu got=%zu pos=%lld\n",
+                  fd, (unsigned long long)nbytes, n, (long long)fpos_before); }
+    if (getenv("PS3_FSLOG")) { static int _fd=0; if(PS3_LOG_FIRST(_fd, 20)) fprintf(stderr,"[FSDBG] fd=%d raw_nbytes=0x%llX clamped=0x%llX buf=0x%08X fpos_before=%lld n=%zu eof=%d err=%d\n", fd,(unsigned long long)raw_nbytes,(unsigned long long)nbytes,buf,(long long)fpos_before,n,feof(g_files[fd]),ferror(g_files[fd])); }
 #ifdef _WIN32
     if (getenv("PS3_FSLOG") && buf==0 && raw_nbytes>0x10000) { static int _b=0; if(PS3_LOG_FIRST(_b, 2)){ void* fr[30]; unsigned short nn=RtlCaptureStackBackTrace(0,30,fr,0); uintptr_t mb=(uintptr_t)GetModuleHandleA(0); fprintf(stderr,"[FSBT] null-buf read caller rvas:"); for(unsigned short i=0;i<nn&&i<16;i++) fprintf(stderr," %llX",(unsigned long long)((uintptr_t)fr[i]-mb)); fprintf(stderr,"\n"); } }
 #endif
@@ -638,8 +711,8 @@ static void cellFsLseek(ppu_context* ctx)
         fprintf(stderr, "[fs] lseek fd=%d off=%lld whence=%u tid=%llu  (by %s)\n", fd, (long long)off, wh,
                 (unsigned long long)ctx->thread_id, w); }
     int worigin = (wh == CELL_FS_SEEK_END) ? SEEK_END : (wh == CELL_FS_SEEK_CUR) ? SEEK_CUR : SEEK_SET;
-    fseek(g_files[fd], (long)off, worigin);
-    long p = ftell(g_files[fd]);
+    FS_SEEK64(g_files[fd], off, worigin);
+    const int64_t p = FS_TELL64(g_files[fd]);
     if (pos_ptr) vm_write64(pos_ptr, (uint64_t)p);
     ctx->gpr[3] = CELL_OK;
 }
@@ -694,10 +767,10 @@ static void cellFsFstat(ppu_context* ctx)
     if (fd < 0 || fd >= FS_MAX || !g_files[fd]) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
     if (getenv("FS_CALLER")) { char w[64]="?"; ppu_guest_caller(w,sizeof w);
         fprintf(stderr, "[fs] fstat fd=%d  (by %s)\n", fd, w); }
-    long cur = ftell(g_files[fd]);
-    fseek(g_files[fd], 0, SEEK_END);
-    long sz = ftell(g_files[fd]);
-    fseek(g_files[fd], cur, SEEK_SET);
+    const int64_t cur = FS_TELL64(g_files[fd]);
+    FS_SEEK64(g_files[fd], 0, SEEK_END);
+    int64_t sz = FS_TELL64(g_files[fd]);
+    FS_SEEK64(g_files[fd], cur, SEEK_SET);
     /* FS_FSTAT_CAP=<bytes>: DIAGNOSTIC. Report a smaller size than the file
      * has. You Don't Know Jack reads a 100 KB archive whole but only probes
      * (open/fstat/close) its 500 KB and 2.4 MB ones; if that branch is driven
@@ -708,11 +781,11 @@ static void cellFsFstat(ppu_context* ctx)
       if (cap && only && *only && !(g_fd_path[fd][0] && strstr(g_fd_path[fd], only))) cap = 0;
       if (cap) { long c = strtol(cap, 0, 0);
           if (c > 0 && sz > c) {
-              fprintf(stderr, "[fs] fstat fd=%d size %ld -> capped %ld (FS_FSTAT_CAP)\n", fd, sz, c);
+              fprintf(stderr, "[fs] fstat fd=%d size %lld -> capped %ld (FS_FSTAT_CAP)\n", fd, (long long)sz, c);
               sz = c; } } }
     struct stat hst; const int have_st = fstat(fileno(g_files[fd]), &hst) == 0;
     if (sb) write_stat(sb, CELL_FS_S_IFREG | 0x1B6, (uint64_t)sz, have_st ? &hst : nullptr);
-    if (getenv("PS3_FSLOG")) { static int _n=0; if(PS3_LOG_FIRST(_n, 12)) fprintf(stderr,"[FSDBG] cellFsFstat(fd=%d) -> size=0x%lX\n",fd,sz); }
+    if (getenv("PS3_FSLOG")) { static int _n=0; if(PS3_LOG_FIRST(_n, 12)) fprintf(stderr,"[FSDBG] cellFsFstat(fd=%d) -> size=0x%llX\n",fd,(unsigned long long)sz); }
     ctx->gpr[3] = CELL_OK;
 }
 
@@ -956,6 +1029,8 @@ static void cellFsAioRead(ppu_context* ctx)
             n = fread(vm_base + buf, 1, (size_t)size, g_files[fd]);
         if (io_hook) io_hook(buf, (uint32_t)size, 1);
         lang_apply(fd, offset, vm_base + buf, n);
+        fs_readlog("aio", fd, offset, buf, n);
+        fs_watch(fd, buf, n, (int64_t)offset, g_fd_path[fd]);
         err = CELL_OK;
     }
     if (getenv("PS3_FSLOG"))

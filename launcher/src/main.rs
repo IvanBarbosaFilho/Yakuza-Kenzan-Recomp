@@ -8,6 +8,7 @@ mod config;
 mod controls;
 mod install;
 mod layout;
+mod shaders;
 mod shortcut;
 mod update;
 mod import;
@@ -34,6 +35,7 @@ enum Tab {
 
 struct App {
     root: PathBuf,
+    skip_launcher: bool,   // KZ_SKIP_LAUNCHER (config::skip_launcher): Home's "Start directly"
     lay: layout::Layout,
     saved: Settings,
     s: Settings,
@@ -57,6 +59,9 @@ struct App {
     /// V1.0.3: the game-file check (verify.rs), and whether one is due when the running install ends
     verify_job: Option<install::Shared>,
     verify_after_install: bool,
+    /// the shader step (shaders.rs): after the install's file check, or from the Install tab
+    shader_job: Option<shaders::ShaderJob>,
+    shaders_after_verify: bool,
     inp: controls::InputFile,
     capture: Option<usize>,
     capture_mods: egui::Modifiers,
@@ -143,6 +148,7 @@ impl App {
         let root = lay.data.clone();
         let s = Settings::load(&root);
         let mut app = App {
+            skip_launcher: config::skip_launcher(),
             st_game: checks::game(&root),
             st_port: checks::port(&lay, &s.fps),
             st_saves: checks::saves(&lay),
@@ -166,6 +172,8 @@ impl App {
             job: None,
             verify_job: None,
             verify_after_install: false,
+            shader_job: None,
+            shaders_after_verify: false,
             inp: controls::InputFile::load(&lay_input),
             capture: None,
             capture_mods: egui::Modifiers::default(),
@@ -203,6 +211,10 @@ impl App {
             app.upd_rx = Some(rx);
         }
         app.reload_log();
+        // the direct start (play_direct) ended with an error: say so here
+        if let Some(m) = STARTUP_EXIT.get().filter(|m| !m.is_empty()) {
+            app.last_exit = Some(m.clone());
+        }
         if let Some(m) = shortcut::ensure(&app.lay.data) {
             app.flash(&m);
         }
@@ -487,6 +499,10 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_game();
         self.poll_lang();
+        if let Some(j) = self.shader_job.as_mut() {
+            j.poll();
+        }
+        poll_verify(self);
         self.update_window(ctx);
         // the embers move: ~30 redraws a second while the window is shown
         ctx.request_repaint_after(Duration::from_millis(33));
@@ -589,8 +605,9 @@ impl eframe::App for App {
                         if let Some(m) = &self.last_exit {
                             ui.label(RichText::new(m).color(MUTED).size(13.5));
                         }
-                        let can = self.st_game.ok && self.st_port.ok && self.st_lang.ok && self.game.is_none();
-                        let label = if self.game.is_some() { "PLAYING…" } else { "PLAY" };
+                        let shading = self.shader_job.as_ref().map(|j| j.running()).unwrap_or(false);
+                        let can = self.st_game.ok && self.st_port.ok && self.st_lang.ok && self.game.is_none() && !shading;
+                        let label = if self.game.is_some() { "PLAYING…" } else if shading { "COMPILING…" } else { "PLAY" };
                         if play_button(ui, label, can).clicked() {
                             self.play();
                         }
@@ -681,6 +698,30 @@ fn home(ui: &mut egui::Ui, app: &mut App) {
         if let Some(when) = last_session(&app.lay) {
             ui.add_space(2.0);
             ui.label(RichText::new(format!("Last session: {when}")).color(MUTED).size(14.0));
+        }
+        if app.st_game.ok {
+            ui.add_space(6.0);
+            let want = !app.skip_launcher;
+            let label = if want { "Start directly from now on" } else { "Show the launcher again" };
+            if ui.button(RichText::new(label).size(14.5)).clicked() {
+                match config::set_skip_launcher(want) {
+                    Ok(()) => {
+                        app.skip_launcher = want;
+                        app.flash(if want { "Next time the game starts directly. F2 -> Display brings the launcher back." }
+                                  else { "The launcher opens first again." });
+                    }
+                    Err(e) => app.flash(&format!("Could not save: {e}")),
+                }
+            }
+            ui.label(RichText::new(if app.skip_launcher {
+                "The launcher is skipped: opening the port starts the game. It still opens for an update or after a crash."
+            } else {
+                "Skips this window when you open the port. To bring it back: F2 -> Display -> Open the launcher at start."
+            }).color(MUTED).size(13.5));
+        }
+        if app.shader_job.is_some() {
+            ui.add_space(6.0);
+            shader_progress(ui, app);
         }
     });
     language_card(ui, app);
@@ -1075,6 +1116,7 @@ fn install_tab(ui: &mut egui::Ui, app: &mut App) {
             std::thread::spawn(move || install::run(root, disc, patch, job));
             app.job = Some(shared);
             app.verify_after_install = true;   /* the files checked as soon as it ends well */
+            app.shaders_after_verify = true;   /* then the shaders compiled, when the files are good */
         }
         if running {
             ui.label(RichText::new("Do not close the launcher while installing.").color(GOLD));
@@ -1096,16 +1138,90 @@ fn install_tab(ui: &mut egui::Ui, app: &mut App) {
                         ui.label(RichText::new(l).monospace().size(12.5).color(MUTED));
                     }
                 });
-            if g.done {
+        }
+    }
+    verify_section(ui, app);
+    shader_section(ui, app);
+}
+
+/// Start the shader step (shaders.rs), unless the game or a step already runs.
+fn start_shaders(app: &mut App) {
+    if app.game.is_some() || app.shader_job.as_ref().map(|j| j.running()).unwrap_or(false) {
+        return;
+    }
+    if app.s != app.saved {
+        app.save();
+    }
+    match shaders::ShaderJob::start(&app.lay, &app.s.fps, &app.s.env()) {
+        Ok(j) => app.shader_job = Some(j),
+        Err(e) => app.flash(&format!("Could not compile the shaders: {e}")),
+    }
+}
+
+/// The shader step's progress and its Skip button (Install tab, and Home while it runs).
+fn shader_progress(ui: &mut egui::Ui, app: &mut App) {
+    let Some(j) = app.shader_job.as_mut() else { return };
+    if j.running() {
+        ui.add(egui::ProgressBar::new(j.frac()).fill(CRIMSON).desired_height(20.0)
+            .text(RichText::new(format!("{:.0}%", j.frac() * 100.0)).color(Color32::WHITE)));
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(j.line()).font(title(15.0)).color(TEXT));
+            if ui.add_enabled(!j.stopping(), egui::Button::new("Skip")).on_hover_text(
+                "Stop now and keep what was compiled: the rest compiles while you play (the first session may stutter).")
+                .clicked() {
+                j.stop();
+            }
+        });
+    } else if let Some((ok, m)) = &j.ended {
+        ui.label(RichText::new(m).font(title(15.0)).color(if *ok { GOLD } else { BAD }));
+    }
+}
+
+/// The Install tab's "Shaders" card.
+fn shader_section(ui: &mut egui::Ui, app: &mut App) {
+    let running = app.shader_job.as_ref().map(|j| j.running()).unwrap_or(false);
+    ui.add_space(10.0);
+    section(ui, "Shaders");
+    card(ui, |ui| {
+        ui.label(RichText::new("Compiles the game's shaders ahead of time, in the background (no window), so the first \
+            session does not stutter while it builds them. It runs on its own after an install; it can be stopped \
+            at any point and run again later to finish.").color(MUTED).size(14.0));
+        ui.add_space(6.0);
+        let b = egui::Button::new(RichText::new(if running { "Compiling…" } else { "Compile shaders" }).color(Color32::WHITE))
+            .fill(CRIMSON).stroke(Stroke::new(1.0, GOLD));
+        if ui.add_enabled(!running && app.st_game.ok && app.game.is_none(), b).clicked() {
+            start_shaders(app);
+        }
+    });
+    ui.add_space(6.0);
+    shader_progress(ui, app);
+}
+
+/// Every frame, whatever tab is shown: the install's end starts the file check, and the check's good end
+/// after an install starts the shader step (with the game running, it waits for the game to close).
+fn poll_verify(app: &mut App) {
+    if let Some(job) = app.job.clone() {
+        let st = job.lock().map(|g| (g.done, g.error.is_none())).ok();
+        if let Some((true, ok)) = st {
+            if app.verify_after_install {
+                app.verify_after_install = false;
                 app.checks_at = None;   // re-check the game on the next frame
-                if app.verify_after_install && g.error.is_none() {
-                    app.verify_after_install = false;
+                if ok {
                     start_verify(app);
+                } else {
+                    app.shaders_after_verify = false;
                 }
             }
         }
     }
-    verify_section(ui, app);
+    let Some(job) = app.verify_job.clone() else { return };
+    let (done, bad) = match job.lock() { Ok(g) => (g.done, g.error.is_some()), Err(_) => return };
+    if done && app.shaders_after_verify && app.game.is_none() {
+        app.shaders_after_verify = false;
+        if !bad {
+            start_shaders(app);
+        }
+    }
 }
 
 /// V1.0.3: start the game-file check (verify.rs) on its own thread.
@@ -1338,6 +1454,45 @@ fn log(ui: &mut egui::Ui, app: &mut App) {
 }
 
 
+/// What the direct start (play_direct) has to tell the window ("" = nothing).
+static STARTUP_EXIT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// The PLAY button's path without the window. None: the game ran and ended well (the launcher exits).
+/// Some(message): open the window (not ready, an update, an error).
+fn play_direct() -> Option<String> {
+    let lay = layout::Layout::detect(find_root());
+    let root = lay.data.clone();
+    let s = Settings::load(&root);
+    if !checks::game(&root).ok || !checks::port(&lay, &s.fps).ok || !checks::language(&lay).ok {
+        return Some(String::new());
+    }
+    if let Some((false, _)) = verify::last_result(&root) {
+        return Some(String::new());
+    }
+    // a newer release: the window, to offer it (at most 3 s; offline the game just starts)
+    if lay.app.is_some() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let skip = update::skipped(&lay.data);
+        let japanese = lang::jp_ready(&lay);
+        std::thread::spawn(move || {
+            let _ = tx.send(update::check(japanese).ok().flatten().filter(|r| r.tag != skip));
+        });
+        if let Ok(Some(_)) = rx.recv_timeout(Duration::from_secs(3)) {
+            return Some(String::new());
+        }
+    }
+    let mut cmd = match lay.play_command(&s.fps, &s.env()) {
+        Ok(c) => c,
+        Err(e) => return Some(format!("Could not prepare the game: {e}")),
+    };
+    let st = match cmd.status() {
+        Ok(st) => st,
+        Err(e) => return Some(format!("Could not start the game: {e}")),
+    };
+    lay.archive_logs();
+    if st.success() { None } else { Some(format!("The game closed with an error ({st}). See the Log tab.")) }
+}
+
 fn main() -> eframe::Result {
     // headless helpers: --unfself <in> <out>, --install <disc> <patch> (tests and scripts)
     let a: Vec<String> = std::env::args().collect();
@@ -1420,6 +1575,15 @@ fn main() -> eframe::Result {
         for l in &g.log { println!("  {l}"); }
         if g.error.is_some() { std::process::exit(1); }
         return Ok(());
+    }
+    // (2026-12-07) KZ_SKIP_LAUNCHER (Home's "Start directly"): the game starts without this window, as PLAY would.
+    // The window opens instead when the game is not ready, a newer release is out, or the game ends with an error.
+    // --launcher: the window, always.
+    if !a.iter().any(|x| x == "--launcher") && config::skip_launcher() {
+        match play_direct() {
+            None => return Ok(()),
+            Some(m) => { let _ = STARTUP_EXIT.set(m); }
+        }
     }
     // Linux / Steam Deck: the launcher's OpenGL path (EGL/GLX through glutin) fails on SteamOS inside
     // the AppImage ("NoGlutinConfigs ... provided display handle is not supported"), and so does wgpu's

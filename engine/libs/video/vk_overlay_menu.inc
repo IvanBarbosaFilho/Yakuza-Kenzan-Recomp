@@ -405,6 +405,10 @@ static void page_display(Rows& R)
         .d("Borderless. Also Alt+Enter or F11.").c(0).live(V_FULLSCREEN);
     mrow_toggle(R, "capture", "Capture-friendly window", s_ui.capture, [](bool on) { s_ui.capture = on; apply_setting(V_CAPTURE, on ? "1" : "0"); })
         .d("Lets Lossless Scaling and OBS grab the game.").c(0).live(V_CAPTURE);
+    mrow_toggle(R, "launcher", "Open the launcher at start", !s_skip_launcher,
+                [](bool on) { s_skip_launcher = !on; set_value(V_SKIP_LAUNCHER, "%d", on ? 0 : 1); })
+        .d("Off: the game starts directly (launcher Home: Start directly).").c(0).var(V_SKIP_LAUNCHER)
+        .st(s_skip_launcher ? "Now: the next start skips the launcher." : "Now: the launcher opens first.");
     /* (Kenzan) PS3_ASPECT_UNSUPPORTED=1: the title has no aspect patch in this build (the backend
      * would stay 16:9 whatever is picked), so the row says so instead of offering choices. */
     if (getenv("PS3_ASPECT_UNSUPPORTED")) {
