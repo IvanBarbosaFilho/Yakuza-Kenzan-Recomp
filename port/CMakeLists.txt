@@ -127,9 +127,17 @@ else()
     target_link_libraries(${PROJECT_NAME} PRIVATE ${CMAKE_DL_LIBS})
 endif()
 
-# app.rc carries the icon, the version block and the manifest, and needs a
-# resource compiler. Listing it as a source on a host that has none is not a
-# link error, it is a "no rule to make" for a file nothing can consume.
+# app.manifest: DPI awareness, so a scaled screen gets the game at full resolution
+# (e.g. 3840x2160 at 225% otherwise gets 1707x960, stretched). The linker merges
+# it into the exe's manifest; no resource compiler needed.
+if(WIN32)
+    target_sources(${PROJECT_NAME} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/app.manifest")
+endif()
+
+# app.rc carries the icon and the version block (never the manifest: that is a
+# duplicate resource), and needs a resource compiler. Listing it as a source on a
+# host that has none is not a link error, it is a "no rule to make" for a file
+# nothing can consume.
 if(WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/app.rc")
     target_sources(${PROJECT_NAME} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/app.rc")
 endif()
